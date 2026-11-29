@@ -2073,6 +2073,49 @@ function buildRoundTex(pairs, { roundNumber = '', fullDocument = true } = {}) {
   ].join('\n');
 }
 
+// One category across every round draft, for checking overlap between rounds.
+// `rounds` is [{ name, roundNumber, pairs: [{ tu, b }] }] in draft order; a missing
+// half of a pair is null. Each question is tagged with its ID, subcategory and
+// difficulty so near-duplicates are easy to trace back.
+function buildCategoryTex(subject, rounds) {
+  const tag = (q) => `\\textcolor{gray}{\\small [\\#${texArg(q.humanId ?? '?')} \\textperiodcentered{} ${texArg(q.subcat || '—')} \\textperiodcentered{} Difficulty ${texArg(q.difficulty ?? '—')}]}`;
+  const half = (label, q, n) => [
+    `\\begin{center} \\textbf{${label}} \\end{center}`, '',
+    q ? `${n}) ${tag(q)} \\\\ ${questionToTex(q)}` : `${n}) \\textit{(empty slot)}`, '',
+  ];
+  const body = [];
+  let total = 0;
+  for (const r of rounds) {
+    const heading = (r.roundNumber ? `Round ${r.roundNumber}` : 'Round —') + (r.name ? ` (${r.name})` : '');
+    body.push(`\\section*{${texArg(heading)}}`, '');
+    if (!r.pairs.length) { body.push(`\\textit{No ${texArg(subject)} questions placed.}`, '', '\\bigskip', ''); continue; }
+    r.pairs.forEach((p, i) => {
+      body.push(...half('TOSS-UP', p.tu, i + 1));
+      body.push(...half(p.b?.tub === 'VB' ? 'VISUAL BONUS' : 'BONUS', p.b, i + 1));
+      body.push('\\hrulefill', '');
+      total += (p.tu ? 1 : 0) + (p.b ? 1 : 0);
+    });
+    body.push('\\pagebreak', '');
+  }
+  return [
+    '\\newcommand{\\roundnumber}{}',
+    ROUND_TEX_PREAMBLE,
+    `\\lfoot{{Berkeley Science Bowl --- ${texArg(subject)}, all rounds}}`,
+    '',
+    '\\begin{document}',
+    '',
+    '\\begin{center}',
+    `  {\\fontfamily{lmss}\\selectfont\\huge\\textbf{${texArg(subject)} --- All Rounds}}`,
+    '',
+    `  \\vspace{6pt} ${total} question${total === 1 ? '' : 's'} across ${rounds.length} round${rounds.length === 1 ? '' : 's'}`,
+    '\\end{center}',
+    '',
+    ...body,
+    '\\end{document}',
+    '',
+  ].join('\n');
+}
+
 // BSBcompile ordering: group complete pairs by subject, shuffle within each
 // subject, then round-robin across subjects so categories interleave.
 function interleaveShuffle(pairs) {
@@ -3231,6 +3274,49 @@ function viewCompile() {
     modal('Round drafts', listHost, { wide: true, onClose: () => { refreshManager = null; } });
   };
 
+  // Export one subject's questions from every draft (split by round) as LaTeX,
+  // so editors can read a whole category side by side and spot overlap.
+  const openCategoryExport = () => {
+    const subjSel = el('select');
+    fillSelect(subjSel, T.SUBJECTS, { value: (s) => s, label: (s) => T.subjectLabel(s) });
+    const emptyChk = el('input', { type: 'checkbox' });
+    const info = el('p', { class: 'muted sm', style: 'margin:8px 0' });
+    const lookup = (id) => (id ? byId.get(id) || app.allQuestions.find((q) => q.id === id) || null : null);
+    const gather = () => {
+      const subject = subjSel.value;
+      return { subject, rounds: sortedDrafts().map((d) => {
+        // The open draft may have unsaved edits; use its working copy.
+        const rows = d.id === activeId && loadedWorkingId === activeId ? workingRows() : (d.slots || []);
+        const pairs = rows.filter((s) => s.subject === subject)
+          .map((s) => ({ tu: lookup(s.tu), b: lookup(s.b) }))
+          .filter((p) => (emptyChk.checked ? true : p.tu || p.b));
+        return { name: d.name, roundNumber: String(d.id === activeId ? titleInp.value.trim() : (d.roundNumber ?? '')).trim(), pairs };
+      }) };
+    };
+    const update = () => {
+      const { rounds } = gather();
+      const n = rounds.reduce((k, r) => k + r.pairs.reduce((m, p) => m + (p.tu ? 1 : 0) + (p.b ? 1 : 0), 0), 0);
+      info.textContent = `${n} question${n === 1 ? '' : 's'} placed across ${rounds.length} round draft${rounds.length === 1 ? '' : 's'}.`;
+    };
+    subjSel.addEventListener('change', update);
+    emptyChk.addEventListener('change', update);
+    update();
+    let dlg;
+    const go = () => {
+      const { subject, rounds } = gather();
+      if (!rounds.length) { toast('No round drafts yet.', 'warn'); return; }
+      dlg.close();
+      showTexModal(buildCategoryTex(subject, rounds), subject + ' all rounds');
+    };
+    dlg = modal('Category across rounds', el('div', {}, [
+      el('p', { class: 'muted sm', style: 'margin:0 0 10px', text: 'Download every question of one category from all round drafts, split under round headers, to check for overlap.' }),
+      labeled('Category', subjSel),
+      el('label', { class: 'row-mid', style: 'gap:6px;margin-top:8px' }, [emptyChk, el('span', { text: 'Include empty slots' })]),
+      info,
+      el('div', { class: 'row-end gap' }, [el('button', { class: 'btn primary', text: '📄 Build LaTeX', onclick: go })]),
+    ]));
+  };
+
   function drawDraftBar() {
     if (reorderActive) { redrawAfterDrag = true; return; } // don't rebuild under a drag
     clear(draftBar);
@@ -3250,6 +3336,7 @@ function viewCompile() {
     draftBar.appendChild(tabs);
     if (isAdminUser) draftBar.appendChild(el('button', { class: 'btn ghost sm', text: '+ New', title: 'Start a new round draft', onclick: newDraft }));
     draftBar.appendChild(el('button', { class: 'btn ghost sm', text: '⋯ Manage', title: isAdminUser ? 'Open, rename, reorder, duplicate or delete round drafts' : 'Open or rename round drafts', onclick: openDraftManager }));
+    draftBar.appendChild(el('button', { class: 'btn ghost sm', text: '📚 By category', title: 'Download one category from every round as LaTeX, to check for overlap', onclick: openCategoryExport }));
   }
 
   // Reconcile the live shared draft list into local UI state. Keeps the active
