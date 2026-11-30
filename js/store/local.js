@@ -538,6 +538,25 @@ export async function restoreCompileDrafts(drafts) {
   return drafts.length;
 }
 
+// Admin: freeze / unfreeze a round. A frozen round can't be changed (by anyone)
+// until an admin unfreezes it — the app enforces that. Only the freeze fields
+// change, not updatedAt, so freezing never looks like an edit to the contents.
+export async function setCompileDraftFrozen(id, frozen) {
+  const u = requireUser();
+  const arr = read(K_COMPILE, []);
+  const d = arr.find((x) => x.id === id);
+  if (!d) throw new Error('That round draft no longer exists.');
+  Object.assign(d, frozenFields(u, frozen));
+  write(K_COMPILE, arr);
+  emitCompile();
+  return { ...d };
+}
+function frozenFields(u, frozen) {
+  return frozen
+    ? { frozen: true, frozenAt: now(), frozenByUid: u.uid, frozenByName: u.displayName || u.email }
+    : { frozen: false, frozenAt: null, frozenByUid: null, frozenByName: null, unfrozenAt: now(), unfrozenByName: u.displayName || u.email };
+}
+
 export async function deleteCompileDraft(id) {
   write(K_COMPILE, read(K_COMPILE, []).filter((d) => d.id !== id));
   emitCompile();

@@ -11,6 +11,7 @@ A complete web app for **writing, reviewing, and finalizing Science Bowl questio
 - **Review panel**: any reviewer can sort/filter the queue, add comments, and **send a question back to its author**, or **approve it** into the finalized database.
 - **Live suggested edits** — reviewers can propose edits to the question text in a Google-Docs / Overleaf “suggesting” style: changes are shown as a live tracked-changes diff, and the author can **Accept** or **Reject** each one. Suggestions appear in real time.
 - **Compile rounds together**: every approved member can open **Compile**, fill Toss-up/Bonus slots from the pool, **pick** an existing question for a specific slot, or **write a new question** straight into a slot. Anyone can edit any question right there (finalized ones stay finalized) — saving the change directly (logged in its history) or sending it to the author as a suggestion to review — or open the full review. Round drafts are shared and merge everyone's changes live; only admins can delete a draft.
+- **Freeze a round** (admins): 🔒 Freeze in Compile (or ⋯ Manage) locks a round draft. Until an admin unfreezes it, nobody — admins included — can change its slots, settings or name, delete it, or edit, review, remove or (un)finalize the questions placed in it. The app enforces this everywhere; `firestore.rules` additionally lets only admins freeze, unfreeze or change a frozen draft (redeploy the rules to apply that server-side).
 - **Finalized database**: searchable, filterable, sortable, and exportable to **CSV** (same columns as your Master Sheet) or **JSON**.
 - **Bulk CSV import** (admin): load a spreadsheet in the same format as your Master Sheet; questions **enter at “in review”** and are assigned to a designated **“main” account**.
 - **Automatic backups**: every few minutes the full question set is snapshotted locally (IndexedDB); admins can download or restore any snapshot.
@@ -131,6 +132,7 @@ js/taxonomy.js        Dropdown options
 js/latex.js           LaTeX segmenting, rendering, validation
 js/text.js            Similarity (duplicate detection) + word-level diff (suggestions)
 js/csv.js             CSV parsing/mapping for bulk import
+js/freeze.js          Frozen rounds: blocks writes to a frozen round and its questions
 js/backup.js          Periodic IndexedDB snapshots of questions + rounds (list / restore / download)
 tests/                Node tests for backups (`node --test tests/`)
 js/ui.js              DOM helpers (elements, modals, toasts)

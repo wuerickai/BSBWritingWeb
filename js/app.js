@@ -4,7 +4,8 @@
 // ────────────────────────────────────────────────────────────────────────────
 
 import { CONFIG } from './config.js';
-import { initStore, S, backendKind } from './store/index.js';
+import { initStore, S as rawS, backendKind } from './store/index.js';
+import { guardStore, frozenDraftHolding, frozenQuestionMessage, isFrozen, draftLabel } from './freeze.js';
 import * as T from './taxonomy.js';
 import { validateLatex, validateQuestion, renderInto, renderMixedToString, allCapsPreservingLatex, escapeHtml } from './latex.js';
 import { findDuplicates, diffToHtml, hasChanges, checkFormat, mergeEdit } from './text.js';
@@ -15,6 +16,30 @@ import {
 } from './ui.js';
 
 const app = { user: null, unsub: null, allQuestions: [], allUnsub: null, allDrafts: [], draftsUnsub: null };
+// The backend, wrapped so nothing can change a frozen round or the questions in
+// it (see js/freeze.js). Frozen state comes from the session-long drafts feed.
+let _guardedStore = null;
+const S = () => _guardedStore || (_guardedStore = guardStore(rawS(), () => app.allDrafts));
+
+// The frozen round holding question `q`, or null.
+const frozenRoundOf = (q) => (q ? frozenDraftHolding(app.allDrafts, q.id) : null);
+// Instead of an editor, show a frozen question read-only with an explanation.
+// Returns true when `q` is frozen (the caller should stop).
+function frozenGate(q) {
+  const d = frozenRoundOf(q);
+  if (!d) return false;
+  modal(`Question #${q.humanId} · frozen`, el('div', {}, [
+    el('div', { class: 'frozen-banner' }, [el('strong', { text: '🔒 Frozen. ' }), el('span', { text: frozenQuestionMessage(d) })]),
+    questionDetail(q),
+  ]), { wide: true });
+  return true;
+}
+// For small dialogs: toast instead. Returns true when frozen.
+function frozenToast(q) {
+  const d = frozenRoundOf(q);
+  if (d) toast(frozenQuestionMessage(d), 'warn');
+  return !!d;
+}
 const view = () => document.getElementById('view');
 const ROUTES = ['write', 'mine', 'mine-finalize', 'review', 'finalized', 'stats', 'graveyard', 'compile', 'admin'];
 
@@ -701,6 +726,7 @@ function viewWrite() {
 
 // ── Editing existing draft / returned question ───────────────────────────────────
 function openEditor(q) {
+  if (frozenGate(q)) return;
   const form = buildQuestionForm(q);
   const msgHost = el('div', {});
   const finish = (errors) => { clear(msgHost); if (errors.length) msgHost.appendChild(errorBox(errors)); };
@@ -809,6 +835,7 @@ function openEditor(q) {
 // The question keeps its current state; the change is written straight through and
 // logged in the review history (action: 'edited').
 function openAdminEditor(q) {
+  if (frozenGate(q)) return;
   const form = buildQuestionForm(q);
   const msgHost = el('div', {});
   const finish = (errors) => { clear(msgHost); if (errors.length) msgHost.appendChild(errorBox(errors)); };
@@ -849,6 +876,8 @@ function questionDetail(q) {
     metaItem('Writer', `${q.writerName || '—'}${q.writerInitials ? ' (' + q.writerInitials + ')' : ''}`),
     metaItemNode('State', stateBadge(q.state)),
   ]);
+  const frozenIn = frozenRoundOf(q);
+  if (frozenIn) meta.appendChild(metaItemNode('Round', el('span', { class: 'chip frozen', title: 'Frozen by ' + (frozenIn.frozenByName || 'an admin') + ' — no edits until an admin unfreezes it', text: '🔒 ' + (frozenIn.name || 'Untitled draft') })));
 
   const qBody = el('div', { class: 'render-block', html: renderMixedToString(q.questionText) });
 
@@ -1084,6 +1113,7 @@ function roundsNote(res) {
 }
 
 function archiveDialog(q, onDone) {
+  if (frozenToast(q)) return;
   const reason = el('textarea', { class: 'inp', rows: 2, placeholder: 'Optional: why is this being removed? (kept with the question)' });
   const stateLabel = (STATE_META[q.state]?.label || q.state);
   const btn = el('button', { class: 'btn danger', text: 'Remove to graveyard' });
@@ -1109,6 +1139,7 @@ function archiveDialog(q, onDone) {
 // Admin-only: take a finalized question out of the finalized database and send
 // it back to the review queue. Captures an optional reason for the history log.
 function unfinalizeDialog(q, onDone) {
+  if (frozenToast(q)) return;
   const reason = el('textarea', { class: 'inp', rows: 2, placeholder: 'Optional: why is this being unfinalized? (shown in its history)' });
   const btn = el('button', { class: 'btn primary', text: 'Unfinalize' });
   const body = el('div', {}, [
@@ -1558,6 +1589,7 @@ function reviewCard(q) {
 }
 
 function openReview(q) {
+  if (frozenGate(q)) return;
   const comment = el('textarea', { class: 'inp', rows: 3, placeholder: 'Suggestions for the writer (required when requesting changes)…' });
   const msg = el('div', { class: 'form-msg' });
 
@@ -2289,6 +2321,7 @@ function editFromCompile(q) {
 // Edit someone else's question. The person chooses: save the change directly
 // (logged in the history), or send it to the author as a suggestion to review.
 function openPeerEditor(q) {
+  if (frozenGate(q)) return;
   const form = buildQuestionForm(q);
   const msgHost = el('div', {});
   const finish = (errors) => { clear(msgHost); if (errors.length) msgHost.appendChild(errorBox(errors)); };
@@ -2349,6 +2382,7 @@ function openPeerEditor(q) {
 }
 
 function reviewFromCompile(q) {
+  if (frozenGate(q)) return;
   if (q.writerUid === app.user.uid) return openMyQuestion(q);
   if (q.state === 'in_review') return openReview(q);
   // Not in the review queue (a draft, sent back, or finalized): show it with its
@@ -2445,6 +2479,8 @@ function viewCompile() {
   let loadedWorkingId = null; // which draft the working copy currently reflects
   const saveUi = () => { try { localStorage.setItem(COMPILE_UI_KEY, JSON.stringify({ openIds, activeId })); } catch {} };
   const getDraft = (id) => drafts.find((d) => d.id === id);
+  // The active round is frozen: the builder goes read-only until an admin unfreezes it.
+  const activeFrozen = () => isFrozen(getDraft(activeId));
 
   function mergeComposition(comp) {
     return T.ROUND_COMPOSITION.map((c) => {
@@ -2489,6 +2525,7 @@ function viewCompile() {
   // autosave from a stale snapshot can't write an old name back.
   const flushSave = async () => {
     if (!activeId || loadedWorkingId !== activeId || pendingHydrate) return;
+    if (activeFrozen()) return; // nothing to save — the round can't change
     try {
       const payload = {
         id: activeId,
@@ -2651,6 +2688,7 @@ function viewCompile() {
   const placeBlocker = (q) => {
     if (draftsLoaded && !drafts.length) return 'There’s no round draft yet — an admin needs to create one.';
     if (!draftsLoaded || loadedWorkingId !== activeId) return 'Still loading round drafts — try again in a moment.';
+    if (activeFrozen()) return `Round ${draftLabel(getDraft(activeId))} is frozen — an admin must unfreeze it first.`;
     if (usedIds().has(q.id)) return 'That question is already in the round.';
     const elsewhere = otherDraftUse().get(q.id);
     if (elsewhere) return `That question is already used in draft “${elsewhere}”.`;
@@ -2782,6 +2820,7 @@ function viewCompile() {
   // Write a new question straight into a slot (or, with no slot, into the next
   // open slot that fits it).
   const writeInto = (slot, role) => {
+    if (activeFrozen()) { toast(`Round ${draftLabel(getDraft(activeId))} is frozen — an admin must unfreeze it first.`, 'warn'); return; }
     const draftId = activeId;
     const draftName = getDraft(draftId)?.name || 'this draft';
     const key = slot ? slot.key : null;
@@ -2897,6 +2936,7 @@ function viewCompile() {
   let dragSrc = null; // { key, role, subject }
   const applyMove = (srcKey, srcRole, dstKey, dstRole) => {
     if (srcKey === dstKey && srcRole === dstRole) return;
+    if (activeFrozen()) return;
     const src = findSlot(srcKey); const dst = findSlot(dstKey);
     if (!src || !dst || !src[srcRole]) return;
     if (src.subject !== dst.subject) { toast('You can only re-pair within the same subject.', 'warn'); return; }
@@ -2921,6 +2961,11 @@ function viewCompile() {
       if (!dragSrc) return;
       applyMove(dragSrc.key, dragSrc.role, slot.key, role);
     });
+    const locked = activeFrozen();
+    if (!q && locked) {
+      node.append(el('span', { class: 'compile-target-role', text: roleLabel }), el('span', { class: 'muted sm', text: '(empty)' }));
+      return node;
+    }
     if (!q) {
       node.append(
         el('span', { class: 'compile-target-role', text: roleLabel }),
@@ -2935,8 +2980,8 @@ function viewCompile() {
     const vbOutOfRound = q.tub === 'VB' && role === 'b' && !visualRound();
     const alsoIn = otherDraftUse().get(q.id); // a clash from an older/concurrent edit
     const twice = dupeIds().has(q.id);
-    node.setAttribute('draggable', 'true');
-    node.title = 'Drag to re-pair (same subject)';
+    if (!locked) node.setAttribute('draggable', 'true');
+    node.title = locked ? 'This round is frozen' : 'Drag to re-pair (same subject)';
     node.addEventListener('dragstart', (e) => { dragSrc = { key: slot.key, role, subject: slot.subject }; node.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', slot.key + '|' + role); } catch {} });
     node.addEventListener('dragend', () => {
       dragSrc = null; node.classList.remove('dragging'); roundHost.querySelectorAll('.drag-over').forEach((n) => n.classList.remove('drag-over'));
@@ -2944,7 +2989,7 @@ function viewCompile() {
     });
     node.append(
       el('div', { class: 'compile-target-head' }, [
-        el('span', { class: 'drag-grip', text: '⠿', title: 'Drag to re-pair' }),
+        locked ? el('span', { class: 'drag-grip', text: '🔒', title: 'Frozen' }) : el('span', { class: 'drag-grip', text: '⠿', title: 'Drag to re-pair' }),
         el('span', { class: 'compile-target-role', text: roleLabel }),
         el('span', { class: 'chip subtle', text: '#' + q.humanId }),
         q.difficulty ? el('span', { class: 'chip subtle', text: 'D' + q.difficulty }) : null,
@@ -2954,7 +2999,9 @@ function viewCompile() {
         q.state !== 'finalized' ? el('span', { class: 'chip warn', title: 'Not finalized yet — ' + (STATE_META[q.state]?.label || q.state), text: 'not final' }) : null,
         twice ? el('span', { class: 'chip danger', title: 'This question is placed more than once in this round — remove the extra', text: 'twice in round' }) : null,
         alsoIn ? el('span', { class: 'chip danger', title: 'Also placed in round draft “' + alsoIn + '” — remove it from one of them', text: 'also in ' + alsoIn }) : null,
-        el('span', { style: 'margin-left:auto; display:flex; gap:2px' }, [
+        el('span', { style: 'margin-left:auto; display:flex; gap:2px' }, locked ? [
+          el('button', { class: 'icon-btn sm', text: '👁', title: 'View #' + q.humanId, onclick: () => modal(`Question #${q.humanId}`, questionDetail(q), { wide: true }) }),
+        ] : [
           el('button', { class: 'icon-btn sm', text: '✎', title: 'Edit #' + q.humanId, onclick: () => editFromCompile(q) }),
           el('button', { class: 'icon-btn sm', text: '⚖', title: 'Review / suggest edits for #' + q.humanId, onclick: () => reviewFromCompile(q) }),
           el('button', { class: 'icon-btn sm', text: '✕', title: 'Remove from the round (the question itself is kept)', onclick: () => { slot[role] = null; redraw(); } }),
@@ -2967,6 +3014,19 @@ function viewCompile() {
 
   const drawRound = () => {
     clear(roundHost);
+    const locked = activeFrozen();
+    const ad = getDraft(activeId);
+    roundHost.classList.toggle('is-frozen', locked);
+    for (const inp of Object.values(compInputs)) inp.disabled = locked;
+    resetBtn.disabled = locked;
+    titleInp.disabled = locked; shuffleChk.disabled = locked; fullDocChk.disabled = locked;
+    if (locked) {
+      roundHost.appendChild(el('div', { class: 'frozen-banner' }, [
+        el('strong', { text: '🔒 This round is frozen' }),
+        el('span', { text: ` by ${ad.frozenByName || 'an admin'}${ad.frozenAt ? ' · ' + fmtDate(ad.frozenAt) : ''}. Nothing in it — slots, settings or its questions — can be changed until an admin unfreezes it.` }),
+        isAdminUser ? el('button', { class: 'btn ghost sm', style: 'margin-left:auto', text: 'Unfreeze', onclick: () => toggleFreeze(activeId) }) : null,
+      ]));
+    }
     let filled = 0; const total = slots.length * 2;
     // Group slots by subject (keeping composition order), then render with the
     // pool's filtered subject surfaced first so it's quick to fill.
@@ -2988,7 +3048,7 @@ function viewCompile() {
       g.slots.forEach((slot, i) => {
         const nCell = el('div', { class: 'compile-pair-n' }, [
           el('span', { text: '#' + (i + 1) }),
-          (slot.tu || slot.b) ? el('button', { class: 'icon-btn sm', text: '⇄', title: 'Swap this pair’s Toss-up and Bonus', onclick: () => { const t = slot.tu; slot.tu = slot.b; slot.b = t; redraw(); } }) : null,
+          (slot.tu || slot.b) && !activeFrozen() ? el('button', { class: 'icon-btn sm', text: '⇄', title: 'Swap this pair’s Toss-up and Bonus', onclick: () => { const t = slot.tu; slot.tu = slot.b; slot.b = t; redraw(); } }) : null,
         ]);
         groupEl.appendChild(el('div', { class: 'compile-pair' }, [
           nCell,
@@ -3201,8 +3261,29 @@ function viewCompile() {
     toast('Duplicated the layout — questions stay in the original draft.');
   };
 
+  // Admin: freeze / unfreeze a round for everyone.
+  const toggleFreeze = async (id) => {
+    const d = getDraft(id); if (!d || !isAdminUser) return;
+    const freezing = !isFrozen(d);
+    const msg = freezing
+      ? `Freeze round ${draftLabel(d)}? Nobody — admins included — can change its slots, settings or name, delete it, or edit, review or remove the questions in it until an admin unfreezes it.`
+      : `Unfreeze round ${draftLabel(d)}? Everyone can edit it and its questions again.`;
+    if (!(await confirmDialog(msg, { confirmText: freezing ? 'Freeze' : 'Unfreeze' }))) return;
+    if (freezing && id === activeId) await flushSave(); // keep the last edits made here
+    try {
+      const res = await S().setCompileDraftFrozen(id, freezing);
+      Object.assign(d, res); // optimistic; the watch confirms
+      // Keep the global copy in step too, so the question guards apply at once.
+      const g = app.allDrafts.find((x) => x.id === id); if (g) Object.assign(g, res);
+    } catch (e) { console.error('freeze draft', e); toast('Couldn’t ' + (freezing ? 'freeze' : 'unfreeze') + ' the round: ' + explainError(e), 'warn'); return; }
+    if (id === activeId) loadWorkingFromDraft(id); // drop any unsaved edits; show the saved round
+    else { drawDraftBar(); refreshManager?.(); }
+    toast(freezing ? `Froze ${draftLabel(d)}.` : `Unfroze ${draftLabel(d)}.`, 'success');
+  };
+
   const renameDraft = async (id) => {
     const d = getDraft(id); if (!d) return;
+    if (isFrozen(d)) { toast(`Round ${draftLabel(d)} is frozen — unfreeze it to rename.`, 'warn'); return; }
     const name = await promptDialog('Rename draft', { value: d.name });
     if (!name) return;
     d.name = name; // optimistic; the watch will confirm
@@ -3223,6 +3304,7 @@ function viewCompile() {
 
   const deleteDraft = async (id) => {
     const d = getDraft(id); if (!d || !isAdminUser) return false;
+    if (isFrozen(d)) { toast(`Round ${draftLabel(d)} is frozen — unfreeze it before deleting.`, 'warn'); return false; }
     if (!(await confirmDialog(`Delete draft “${d.name}”? This deletes it for everyone and can’t be undone.`, { danger: true, confirmText: 'Delete' }))) return false;
     try { await S().deleteCompileDraft(id); }
     catch (e) { console.error('delete draft', e); toast('Couldn’t delete the draft.', 'warn'); return false; }
@@ -3256,15 +3338,17 @@ function viewCompile() {
           isAdminUser ? el('span', { class: 'drag-grip', text: '⠿', title: 'Drag to reorder' }) : null,
           el('div', { class: 'grow' }, [
             el('strong', { text: d.name }),
+            isFrozen(d) ? el('span', { class: 'chip frozen', style: 'margin-left:8px', title: 'Frozen by ' + (d.frozenByName || 'an admin'), text: '🔒 frozen' }) : null,
             isActive ? el('span', { class: 'chip', style: 'margin-left:8px', text: 'active' }) : (isOpen ? el('span', { class: 'chip subtle', style: 'margin-left:8px', text: 'open' }) : null),
             clashes.get(d.id) ? el('span', { class: 'chip danger', style: 'margin-left:8px', title: 'Questions also placed in another draft (or twice in this one)', text: `${clashes.get(d.id)} duplicate${clashes.get(d.id) === 1 ? '' : 's'}` }) : null,
             el('div', { class: 'muted sm', text: `Round ${d.roundNumber || '—'} · ${filled} question${filled === 1 ? '' : 's'} placed · updated ${fmtDate(d.updatedAt)}${by}` }),
           ]),
           el('div', { class: 'row-end gap' }, [
             el('button', { class: 'btn ' + (isActive ? 'ghost' : 'primary') + ' sm', text: isActive ? 'Active' : (isOpen ? 'Switch to' : 'Open'), disabled: isActive, onclick: () => loadDraft(d.id) }),
-            el('button', { class: 'btn ghost sm', text: 'Rename', onclick: () => renameDraft(d.id) }),
+            el('button', { class: 'btn ghost sm', text: 'Rename', disabled: isFrozen(d), onclick: () => renameDraft(d.id) }),
+            isAdminUser ? el('button', { class: 'btn ghost sm', text: isFrozen(d) ? 'Unfreeze' : 'Freeze', title: isFrozen(d) ? 'Allow edits to this round again' : 'Lock this round and its questions against edits', onclick: () => toggleFreeze(d.id) }) : null,
             isAdminUser ? el('button', { class: 'btn ghost sm', text: 'Duplicate', onclick: () => duplicateDraft(d.id) }) : null,
-            isAdminUser ? el('button', { class: 'btn danger sm', text: 'Delete', onclick: () => deleteDraft(d.id) }) : null,
+            isAdminUser ? el('button', { class: 'btn danger sm', text: 'Delete', disabled: isFrozen(d), onclick: () => deleteDraft(d.id) }) : null,
           ]),
         ]), d.id, false));
       }
@@ -3329,12 +3413,14 @@ function viewCompile() {
       tabs.appendChild(makeDraftDraggable(el('div', { class: 'draft-tab' + (isActive ? ' active' : ''), title: isAdminUser ? 'Drag to reorder' : '' }, [
         // The first click of a double-click switches tabs and rebuilds this bar, so
         // `dblclick` never reaches the new button; read the click count instead.
-        el('button', { class: 'draft-tab-name', text: d.name, title: 'Updated ' + fmtDate(d.updatedAt) + ' · double-click to rename', onclick: (e) => (e.detail === 2 ? renameDraft(id) : loadDraft(id)) }),
+        el('button', { class: 'draft-tab-name', text: (isFrozen(d) ? '🔒 ' : '') + d.name, title: (isFrozen(d) ? 'Frozen by ' + (d.frozenByName || 'an admin') + ' · ' : '') + 'Updated ' + fmtDate(d.updatedAt) + ' · double-click to rename', onclick: (e) => (e.detail === 2 ? renameDraft(id) : loadDraft(id)) }),
         el('button', { class: 'draft-tab-x', text: '✕', title: 'Close tab (the draft is kept)', onclick: (e) => { e.stopPropagation(); closeDraftTab(id); } }),
       ]), id, true));
     }
     draftBar.appendChild(tabs);
     if (isAdminUser) draftBar.appendChild(el('button', { class: 'btn ghost sm', text: '+ New', title: 'Start a new round draft', onclick: newDraft }));
+    const ad = getDraft(activeId);
+    if (isAdminUser && ad) draftBar.appendChild(el('button', { class: 'btn ghost sm', text: isFrozen(ad) ? '🔓 Unfreeze' : '🔒 Freeze', title: isFrozen(ad) ? 'Allow edits to this round again' : 'Lock this round and its questions so nobody can change them until an admin unfreezes it', onclick: () => toggleFreeze(activeId) }));
     draftBar.appendChild(el('button', { class: 'btn ghost sm', text: '⋯ Manage', title: isAdminUser ? 'Open, rename, reorder, duplicate or delete round drafts' : 'Open or rename round drafts', onclick: openDraftManager }));
     draftBar.appendChild(el('button', { class: 'btn ghost sm', text: '📚 By category', title: 'Download one category from every round as LaTeX, to check for overlap', onclick: openCategoryExport }));
   }
@@ -3362,7 +3448,8 @@ function viewCompile() {
     if (!openIds.length) openIds = [sortedDrafts()[0].id];
     if (!openIds.includes(activeId)) activeId = openIds[0];
     saveUi();
-    if (loadedWorkingId !== activeId) loadWorkingFromDraft(activeId);
+    // A frozen round can't hold unsaved edits: always show it as saved.
+    if (loadedWorkingId !== activeId || activeFrozen()) loadWorkingFromDraft(activeId);
     else {
       mergeRemote(getDraft(activeId)); // someone else may have edited this round
       drawDraftBar(); refreshManager?.(); drawPool(); drawRound(); // other drafts' picks changed
@@ -3377,7 +3464,7 @@ function viewCompile() {
     const head = el('div', { class: 'pv-qhead' }, [
       el('span', { class: 'pv-num', text: n + ')' }),
       el('span', { class: 'pv-subj', html: `${escapeHtml(q.subject)} — <em>${q.type === 'SA' ? 'Short Answer' : 'Multiple Choice'}</em>` }),
-      el('span', { style: 'margin-left:auto; display:flex; gap:2px' }, [
+      activeFrozen() ? null : el('span', { style: 'margin-left:auto; display:flex; gap:2px' }, [
         el('button', { class: 'icon-btn sm', text: '✎', title: 'Edit #' + q.humanId, onclick: () => editFromCompile(q) }),
         el('button', { class: 'icon-btn sm', text: '⚖', title: 'Review / suggest edits for #' + q.humanId, onclick: () => reviewFromCompile(q) }),
       ]),

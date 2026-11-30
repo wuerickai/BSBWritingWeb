@@ -130,8 +130,16 @@ service cloud.firestore {
     // meta/compileClaim_*  — which draft holds a question (one round per question)
     // Every approved member can read and write these. Admin-only Compile actions
     // (creating, deleting and reordering drafts) are enforced by the app.
+    // Frozen rounds: only admins may freeze/unfreeze a draft, and while a draft
+    // is frozen only admins may change or delete it (the app also blocks admins
+    // until they unfreeze it).
     match /meta/{doc} {
-      allow read, write: if isApproved();
+      function frozenNow() { return resource.data.get('frozen', false) == true; }
+      function frozenAfter() { return request.resource.data.get('frozen', false) == true; }
+      allow read: if isApproved();
+      allow create: if isApproved() && (isAdmin() || !frozenAfter());
+      allow update: if isApproved() && (isAdmin() || (!frozenNow() && !frozenAfter()));
+      allow delete: if isApproved() && (isAdmin() || !frozenNow());
     }
   }
 }

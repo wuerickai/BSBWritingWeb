@@ -601,6 +601,19 @@ export async function restoreCompileDrafts(drafts) {
   return n;
 }
 
+// Admin: freeze / unfreeze a round. A frozen round can't be changed (by anyone)
+// until an admin unfreezes it — the app enforces that, and firestore.rules lets
+// only admins change a frozen draft. Only the freeze fields change, not
+// updatedAt, so freezing never looks like an edit to the round's contents.
+export async function setCompileDraftFrozen(id, frozen) {
+  const u = requireUser();
+  const data = frozen
+    ? { frozen: true, frozenAt: now(), frozenByUid: u.uid, frozenByName: u.displayName || u.email }
+    : { frozen: false, frozenAt: null, frozenByUid: null, frozenByName: null, unfrozenAt: now(), unfrozenByName: u.displayName || u.email };
+  await F.updateDoc(draftRef(id), data);
+  return { id, ...data };
+}
+
 export async function deleteCompileDraft(id) {
   await F.deleteDoc(draftRef(id));
 }
