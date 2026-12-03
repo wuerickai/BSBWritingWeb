@@ -505,6 +505,7 @@ export async function saveCompileDraft(draft) {
   }
   for (const k of ['shuffle', 'fullDoc']) if (isNew || draft[k] !== undefined) data[k] = draft[k] !== false;
   if (Number.isFinite(draft.order)) data.order = draft.order;
+  if (typeof draft.exportOrder === 'string') data.exportOrder = draft.exportOrder;
   Object.assign(data, { updatedAt: now(), updatedByUid: u.uid, updatedByName: u.displayName || u.email });
   let rec;
   if (existing) { Object.assign(existing, data); rec = existing; }

@@ -488,7 +488,8 @@ function draftShape(u, data, isNew) {
   for (const k of ['shuffle', 'fullDoc']) {
     if (isNew || data[k] !== undefined) out[k] = data[k] !== false;
   }
-  if (Number.isFinite(data.order)) out.order = data.order; // shared position (admins set it)
+  if (Number.isFinite(data.order)) out.order = data.order;
+  if (typeof data.exportOrder === 'string') out.exportOrder = data.exportOrder; // shared position (admins set it)
   out.updatedAt = now();
   out.updatedByUid = u.uid;
   out.updatedByName = u.displayName || u.email;

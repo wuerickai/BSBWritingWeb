@@ -11,6 +11,7 @@ import { validateLatex, validateQuestion, renderInto, renderMixedToString, allCa
 import { findDuplicates, diffToHtml, hasChanges, checkFormat, mergeEdit } from './text.js';
 import { csvToQuestions } from './csv.js';
 import * as Backup from './backup.js';
+import { EXPORT_ORDERS, exportOrderOf, fixedOrder } from './order.js';
 import {
   el, clear, fillSelect, toast, modal, confirmDialog, promptDialog, fmtDate, stateBadge, debounce, STATE_META,
 } from './ui.js';
@@ -2271,7 +2272,7 @@ function blankDraftState() {
     composition: T.ROUND_COMPOSITION.map((c) => ({ subject: c.subject, pairs: c.pairs })),
     slots: [],
     roundNumber: '1',
-    shuffle: true,
+    exportOrder: 'shuffle',
     fullDoc: true,
   };
 }
@@ -2284,7 +2285,8 @@ function newDraftState(name, state) {
     composition: (Array.isArray(s.composition) ? s.composition : base.composition).map((c) => ({ subject: c.subject, pairs: c.pairs })),
     slots: (Array.isArray(s.slots) ? s.slots : base.slots).map((x) => ({ subject: x.subject, tu: x.tu || null, b: x.b || null })),
     roundNumber: s.roundNumber ?? base.roundNumber,
-    shuffle: s.shuffle ?? base.shuffle,
+    exportOrder: state ? exportOrderOf(s) : base.exportOrder,
+    shuffle: state ? exportOrderOf(s) === 'shuffle' : true,
     fullDoc: s.fullDoc ?? base.fullDoc,
   };
 }
@@ -2558,7 +2560,8 @@ function viewCompile() {
   let base = null;
   let remoteWaiting = false; // a merge deferred until a drag finishes
   const workingRows = () => slots.map((s) => ({ subject: s.subject, tu: s.tu?.id || null, b: s.b?.id || null }));
-  const workingOpts = () => ({ roundNumber: titleInp.value.trim(), shuffle: shuffleChk.checked, fullDoc: fullDocChk.checked });
+  // `shuffle` is still written so older clients keep a sensible checkbox.
+  const workingOpts = () => ({ roundNumber: titleInp.value.trim(), exportOrder: orderSel.value, shuffle: orderSel.value === 'shuffle', fullDoc: fullDocChk.checked });
   const cellMap = (rows) => {
     const m = new Map(); const n = {};
     for (const r of rows || []) {
@@ -2572,7 +2575,7 @@ function viewCompile() {
   const snapshotOf = (d) => ({
     cells: cellMap(d.slots),
     comp: compOf(d.composition),
-    opts: { roundNumber: String(d.roundNumber ?? '').trim(), shuffle: d.shuffle !== false, fullDoc: d.fullDoc !== false },
+    opts: { roundNumber: String(d.roundNumber ?? '').trim(), exportOrder: exportOrderOf(d), fullDoc: d.fullDoc !== false },
   });
   const sameCells = (a, b) => { for (const k of new Set([...a.keys(), ...b.keys()])) if ((a.get(k) ?? null) !== (b.get(k) ?? null)) return false; return true; };
   const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -2601,7 +2604,7 @@ function viewCompile() {
       }
     }
     titleInp.value = pick(local.opts.roundNumber, base.opts.roundNumber, remote.opts.roundNumber);
-    shuffleChk.checked = pick(local.opts.shuffle, base.opts.shuffle, remote.opts.shuffle);
+    orderSel.value = pick(local.opts.exportOrder, base.opts.exportOrder, remote.opts.exportOrder);
     fullDocChk.checked = pick(local.opts.fullDoc, base.opts.fullDoc, remote.opts.fullDoc);
     base = remote;
     drawAll();
@@ -3019,7 +3022,7 @@ function viewCompile() {
     roundHost.classList.toggle('is-frozen', locked);
     for (const inp of Object.values(compInputs)) inp.disabled = locked;
     resetBtn.disabled = locked;
-    titleInp.disabled = locked; shuffleChk.disabled = locked; fullDocChk.disabled = locked;
+    titleInp.disabled = locked; orderSel.disabled = locked; fullDocChk.disabled = locked;
     if (locked) {
       roundHost.appendChild(el('div', { class: 'frozen-banner' }, [
         el('strong', { text: '🔒 This round is frozen' }),
@@ -3086,7 +3089,7 @@ function viewCompile() {
     base = snapshotOf(d);
     setComposition(d.composition);
     titleInp.value = d.roundNumber ?? '';
-    shuffleChk.checked = d.shuffle !== false;
+    orderSel.value = exportOrderOf(d);
     fullDocChk.checked = d.fullDoc !== false;
     updateCompTotal();
     buildSlots(false);
@@ -3510,10 +3513,11 @@ function viewCompile() {
 
   // ── Export controls (live in the preview panel) ──
   const titleInp = el('input', { class: 'inp sm', value: '1', placeholder: 'e.g. 3', style: 'width:80px' });
-  const shuffleChk = el('input', { type: 'checkbox', checked: true });
+  const orderSel = el('select', { class: 'inp sm', title: 'Order of the pairs in the exported round' },
+    EXPORT_ORDERS.map((o) => el('option', { value: o.value, text: o.label })));
   const fullDocChk = el('input', { type: 'checkbox', checked: true });
   titleInp.addEventListener('input', () => { queueSave(); drawRound(); }); // redraw: VB slots depend on the round number
-  shuffleChk.addEventListener('change', queueSave);
+  orderSel.addEventListener('change', queueSave);
   fullDocChk.addEventListener('change', queueSave);
 
   // The last shuffled export order, reused while the round's pairs are unchanged
@@ -3521,7 +3525,11 @@ function viewCompile() {
   let lastOrder = null;
   const pairKey = (s) => s.tu.id + '|' + s.b.id;
   const orderPairs = (complete) => {
-    if (!shuffleChk.checked) return complete;
+    if (orderSel.value === 'listed') return complete;
+    if (orderSel.value === 'fixed') {
+      const keep = new Set(complete);
+      return fixedOrder(slots).filter((s) => keep.has(s));
+    }
     const keys = complete.map(pairKey);
     if (lastOrder && lastOrder.length === keys.length && keys.every((k) => lastOrder.includes(k))) {
       const byKey = new Map(complete.map((s) => [pairKey(s), s]));
@@ -3599,7 +3607,7 @@ function viewCompile() {
       el('div', { class: 'compile-col-head' }, [el('h3', { text: 'Preview' }), el('div', { class: 'compile-export-btns' }, [compileBtn, compileJsonBtn])]),
       el('div', { class: 'compile-options' }, [
         field('Round #', titleInp),
-        el('label', { class: 'compile-check' }, [shuffleChk, el('span', { class: 'sm', text: 'Shuffle on export' })]),
+        field('Order', orderSel),
         el('label', { class: 'compile-check' }, [fullDocChk, el('span', { class: 'sm', text: 'Full document' })]),
       ]),
       previewHost,
