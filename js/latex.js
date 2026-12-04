@@ -259,8 +259,8 @@ export function validateLatex(src, { allowEmpty = false } = {}) {
   }
   if (stack.length) errors.push(`Unclosed environment(s): ${stack.map((s) => `\\begin{${s}}`).join(', ')}.`);
 
-  // 5. \left / \right balance.
-  const lefts = (src.match(/\\left/g) || []).length, rights = (src.match(/\\right/g) || []).length;
+  // 5. \left / \right balance (whole commands only, so \rightarrow, \leftarrow, … don't count).
+  const lefts = (src.match(/\\left(?![a-zA-Z])/g) || []).length, rights = (src.match(/\\right(?![a-zA-Z])/g) || []).length;
   if (lefts !== rights) errors.push(`Unbalanced \\left and \\right: ${lefts} vs ${rights}.`);
 
   // 6. KaTeX parse of every math chunk + bare \ce{}/\pu{}.

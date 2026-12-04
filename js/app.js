@@ -12,6 +12,8 @@ import { findDuplicates, diffToHtml, hasChanges, checkFormat, mergeEdit } from '
 import { csvToQuestions } from './csv.js';
 import * as Backup from './backup.js';
 import { EXPORT_ORDERS, exportOrderOf, fixedOrder } from './order.js';
+import { parseRoundTex, mossToRound } from './texround.js';
+import { readZip, makeZip } from './zip.js';
 import {
   el, clear, fillSelect, toast, modal, confirmDialog, promptDialog, fmtDate, stateBadge, debounce, STATE_META,
 } from './ui.js';
@@ -42,7 +44,7 @@ function frozenToast(q) {
   return !!d;
 }
 const view = () => document.getElementById('view');
-const ROUTES = ['write', 'mine', 'mine-finalize', 'review', 'finalized', 'stats', 'graveyard', 'compile', 'admin'];
+const ROUTES = ['write', 'mine', 'mine-finalize', 'review', 'finalized', 'stats', 'graveyard', 'compile', 'converter', 'admin'];
 
 // Questions that still count as "live" — everything not moved to the Graveyard.
 // The global feed keeps archived questions (so they stay backed up); dedupe and
@@ -215,6 +217,7 @@ function renderHeader() {
       ['graveyard', '🪦 Graveyard'],
     );
     tabs.push(['compile', '📄 Compile']);
+    tabs.push(['converter', '⇄ Converter']);
     if (app.user.role === 'admin') tabs.push(['admin', '⚙ Admin']);
     const nav = el('nav', { class: 'tabs' });
     const cur = currentRoute();
@@ -424,6 +427,7 @@ function routeTo(route) {
     case 'stats': return viewStats();
     case 'graveyard': return viewGraveyard();
     case 'compile': return viewCompile();
+    case 'converter': return viewConverter();
     case 'admin': return app.user.role === 'admin' ? viewAdmin() : viewWrite();
     default: return viewWrite();
   }
@@ -3742,6 +3746,333 @@ function showJsonModal(json, title) {
     ]),
   ]);
   modal('Compiled round — MoSS JSON', body, { wide: true });
+}
+
+// ── View: Converter (round LaTeX ⇄ MoSS JSON) ─────────────────────────────────────
+// Reads rounds written in the Compile → LaTeX layout (see js/texround.js) and
+// turns them into the same MoSS packet JSON as Compile → JSON, and MoSS packets
+// back into that LaTeX — one round at a time, or a whole .zip / folder at once.
+
+// Same shape as buildRoundMoss; a half-pair is kept rather than dropped.
+function roundTexToMoss(parsed, { packet, source, year }) {
+  const questions = [];
+  parsed.pairs.forEach((p, i) => {
+    if (p.tu) questions.push(questionToMoss(p.tu, questions.length + 1, i + 1, 'TOSSUP', source));
+    if (p.b) questions.push(questionToMoss(p.b, questions.length + 1, i + 1, 'BONUS', source));
+  });
+  return { packet, year, questions };
+}
+
+const texBaseName = (path) => String(path || '').split('/').pop().replace(/\.tex$/i, '');
+// "Round N" from \roundnumber, else from a number in the file name, else the file name.
+function defaultPacketName(parsed, path) {
+  if (parsed.roundNumber) return 'Round ' + parsed.roundNumber;
+  const base = texBaseName(path);
+  const num = /(\d+)/.exec(base);
+  return num ? 'Round ' + Number(num[1]) : base || 'Round';
+}
+
+function warningsList(warnings) {
+  if (!warnings.length) return null;
+  return el('details', { class: 'muted sm', style: 'margin-top:8px' }, [
+    el('summary', { text: `${warnings.length} warning${warnings.length === 1 ? '' : 's'}` }),
+    el('ul', { style: 'margin:6px 0 0;padding-left:20px' }, warnings.map((w) => el('li', { text: w }))),
+  ]);
+}
+
+function viewConverter() {
+  const host = clear(view());
+  let tab = 'tex';
+  const tabs = el('div', { class: 'subtabs' });
+  const content = el('div');
+  const tabBtn = (key, label) => el('button', { class: 'subtab' + (tab === key ? ' active' : ''), text: label, onclick: () => { tab = key; draw(); } });
+  const draw = () => {
+    clear(tabs).append(
+      tabBtn('tex', 'TeX → JSON'), tabBtn('texBatch', 'Overleaf project → JSON'),
+      tabBtn('json', 'JSON → TeX'), tabBtn('jsonBatch', 'JSON files → TeX'),
+    );
+    const panel = { tex: converterSingle, texBatch: () => converterBatch(TEX_TO_JSON), json: converterJsonSingle, jsonBatch: () => converterBatch(JSON_TO_TEX) }[tab];
+    clear(content).appendChild(panel());
+  };
+  host.appendChild(el('div', { class: 'page' }, [
+    el('div', { class: 'page-head' }, [
+      el('h1', { text: '⇄ Converter' }),
+      el('p', { class: 'muted', text: 'Convert between round LaTeX (the layout Compile → LaTeX writes) and the MoSS JSON that Compile → JSON exports, one round at a time or a whole folder at once.' }),
+    ]),
+    tabs, content,
+  ]));
+  draw();
+}
+
+// A MoSS packet → the same round LaTeX Compile → LaTeX writes. Pairs missing a
+// half are left out (mossToRound has already warned about them).
+function mossRoundToTex(round, { roundNumber = round.roundNumber, fullDocument = true } = {}) {
+  return buildRoundTex(round.pairs.filter((p) => p.tu && p.b), { roundNumber, fullDocument });
+}
+
+const MONO = 'width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.82rem;white-space:pre';
+
+// Copy + download buttons for a converted text (getText returns '' until there is one).
+function outputButtons(getText, getName, type, ext) {
+  return el('div', { class: 'row-end gap' }, [
+    el('button', { class: 'btn ghost', text: 'Copy', onclick: async () => {
+      const t = getText();
+      if (!t) { toast('Convert a round first.', 'warn'); return; }
+      try { await navigator.clipboard.writeText(t); toast('Copied to clipboard.', 'success'); }
+      catch { toast('Couldn’t copy — select the text and copy it instead.', 'warn'); }
+    } }),
+    el('button', { class: 'btn primary', text: `⬇ Download ${ext}`, onclick: () => {
+      const t = getText();
+      if (!t) { toast('Convert a round first.', 'warn'); return; }
+      triggerDownload(new Blob([t], { type }), (getName() || 'round').replace(/[^a-z0-9._-]+/gi, '_') + ext);
+    } }),
+  ]);
+}
+
+function converterSingle() {
+  const texInp = el('textarea', { class: 'inp', style: MONO + ';min-height:260px', placeholder: 'Paste a round’s LaTeX here, or open a .tex file…' });
+  const packetInp = el('input', { class: 'inp', placeholder: 'e.g. Round 3' });
+  const sourceInp = el('input', { class: 'inp', placeholder: 'e.g. Round 3 draft' });
+  const yearInp = el('input', { class: 'inp', type: 'number', value: String(new Date().getFullYear()) });
+  const out = el('textarea', { class: 'inp', style: MONO + ';min-height:260px', readOnly: true });
+  const status = el('div', { class: 'muted sm' });
+  let fileName = '';
+  let touched = { packet: false, source: false, year: false };
+  let json = '';
+
+  const convert = () => {
+    clear(status);
+    json = '';
+    out.value = '';
+    if (!texInp.value.trim()) { status.textContent = 'Nothing to convert yet.'; return; }
+    const parsed = parseRoundTex(texInp.value);
+    if (!touched.packet) packetInp.value = defaultPacketName(parsed, fileName);
+    if (!touched.source) sourceInp.value = fileName ? texBaseName(fileName) : packetInp.value;
+    if (!touched.year && parsed.year) yearInp.value = String(parsed.year);
+    if (!parsed.questionCount) {
+      status.append(el('span', { class: 'chip danger', text: 'No questions found' }), ' Expected “\\begin{center} \\textbf{TOSS-UP} \\end{center}” / “BONUS” headings before each question.');
+      return;
+    }
+    const packet = roundTexToMoss(parsed, { packet: packetInp.value.trim() || 'Round', source: sourceInp.value.trim(), year: Number(yearInp.value) || new Date().getFullYear() });
+    json = JSON.stringify(packet, null, 2);
+    out.value = json;
+    status.append(
+      el('span', { class: 'chip' + (parsed.warnings.length ? ' warn' : ''), text: `${parsed.pairs.length} pair${parsed.pairs.length === 1 ? '' : 's'} · ${packet.questions.length} questions` }),
+      warningsList(parsed.warnings) || '',
+    );
+  };
+  const reconvert = debounce(convert, 250);
+  texInp.addEventListener('input', reconvert);
+  for (const [key, inp] of [['packet', packetInp], ['source', sourceInp], ['year', yearInp]]) {
+    inp.addEventListener('input', () => { touched[key] = true; reconvert(); });
+  }
+
+  const fileInp = el('input', { type: 'file', accept: '.tex,text/x-tex,text/plain', style: 'display:none', onchange: async () => {
+    const f = fileInp.files[0];
+    if (!f) return;
+    fileName = f.name;
+    touched = { packet: false, source: false, year: false };
+    texInp.value = await f.text();
+    fileInp.value = '';
+    convert();
+  } });
+
+  return el('div', { class: 'card' }, [
+    el('div', { class: 'row-end gap', style: 'justify-content:space-between;margin-bottom:10px' }, [
+      el('span', { class: 'field-label', text: 'Round LaTeX' }),
+      el('button', { class: 'btn ghost sm', text: '📂 Open .tex file', onclick: () => fileInp.click() }),
+    ]),
+    fileInp,
+    texInp,
+    el('div', { class: 'grid-3', style: 'margin-top:14px' }, [field('Packet name', packetInp), field('Source', sourceInp), field('Year', yearInp)]),
+    status,
+    el('div', { class: 'field', style: 'margin-top:14px' }, [el('span', { class: 'field-label', text: 'MoSS JSON' }), out]),
+    outputButtons(() => json, () => packetInp.value.trim(), 'application/json', '.json'),
+  ]);
+}
+
+function converterJsonSingle() {
+  const jsonInp = el('textarea', { class: 'inp', style: MONO + ';min-height:260px', placeholder: 'Paste a MoSS packet (.json) here, or open a .json file…' });
+  const roundInp = el('input', { class: 'inp', placeholder: 'e.g. 3' });
+  const fullDocChk = el('input', { type: 'checkbox', checked: true });
+  const out = el('textarea', { class: 'inp', style: MONO + ';min-height:260px', readOnly: true });
+  const status = el('div', { class: 'muted sm' });
+  let touchedRound = false;
+  let tex = '';
+
+  const convert = () => {
+    clear(status);
+    tex = '';
+    out.value = '';
+    if (!jsonInp.value.trim()) { status.textContent = 'Nothing to convert yet.'; return; }
+    let round;
+    try { round = mossToRound(JSON.parse(jsonInp.value)); }
+    catch (err) { status.append(el('span', { class: 'chip danger', text: err instanceof SyntaxError ? 'Not valid JSON' : 'Can’t convert' }), ' ' + err.message); return; }
+    if (!touchedRound) roundInp.value = round.roundNumber;
+    const complete = round.pairs.filter((p) => p.tu && p.b).length;
+    if (!complete) { status.append(el('span', { class: 'chip danger', text: 'No complete toss-up + bonus pairs' })); return; }
+    tex = mossRoundToTex(round, { roundNumber: roundInp.value.trim(), fullDocument: fullDocChk.checked });
+    out.value = tex;
+    status.append(
+      el('span', { class: 'chip' + (round.warnings.length ? ' warn' : ''), text: `${complete} pair${complete === 1 ? '' : 's'} · ${complete * 2} questions` }),
+      warningsList(round.warnings) || '',
+    );
+  };
+  const reconvert = debounce(convert, 250);
+  jsonInp.addEventListener('input', reconvert);
+  roundInp.addEventListener('input', () => { touchedRound = true; reconvert(); });
+  fullDocChk.addEventListener('change', convert);
+
+  const fileInp = el('input', { type: 'file', accept: '.json,application/json', style: 'display:none', onchange: async () => {
+    const f = fileInp.files[0];
+    if (!f) return;
+    touchedRound = false;
+    jsonInp.value = await f.text();
+    fileInp.value = '';
+    convert();
+  } });
+
+  return el('div', { class: 'card' }, [
+    el('div', { class: 'row-end gap', style: 'justify-content:space-between;margin-bottom:10px' }, [
+      el('span', { class: 'field-label', text: 'MoSS JSON' }),
+      el('button', { class: 'btn ghost sm', text: '📂 Open .json file', onclick: () => fileInp.click() }),
+    ]),
+    fileInp,
+    jsonInp,
+    el('div', { class: 'row-end gap', style: 'justify-content:flex-start;margin-top:14px' }, [
+      field('Round number', roundInp),
+      el('label', { class: 'muted sm', style: 'display:flex;gap:6px;align-items:center' }, [fullDocChk, 'Full document (preamble + title page)']),
+    ]),
+    el('p', { class: 'muted sm', style: 'margin:0', text: 'MoSS JSON doesn’t store subcategories, Visual Bonus labels or \\emph styling, so those can’t come back. Chemistry and pronunciation guides are restored as \\ce{…} and \\pron{…}.' }),
+    status,
+    el('div', { class: 'field', style: 'margin-top:14px' }, [el('span', { class: 'field-label', text: 'Round LaTeX' }), out]),
+    outputButtons(() => tex, () => (roundInp.value.trim() ? 'Round ' + roundInp.value.trim() : 'Round'), 'application/x-tex', '.tex'),
+  ]);
+}
+
+// What the batch panel converts. convert(text, path) returns
+// { text, label, count, warnings }, or null to skip a file that isn't a round.
+const TEX_TO_JSON = {
+  from: '.tex', to: '.json', suffix: 'json',
+  intro: 'In Overleaf use Menu → Download → Source to get the project as a .zip, or unzip it and choose the folder. Every .tex file with round questions becomes a .json file in the same place in the tree; you get them all in one .zip folder.',
+  convert(text, path) {
+    const parsed = parseRoundTex(text);
+    if (!parsed.questionCount) return null;
+    const packet = roundTexToMoss(parsed, {
+      packet: defaultPacketName(parsed, path), source: texBaseName(path), year: parsed.year || new Date().getFullYear(),
+    });
+    return { text: JSON.stringify(packet, null, 2) + '\n', label: packet.packet, count: packet.questions.length, warnings: parsed.warnings };
+  },
+};
+const JSON_TO_TEX = {
+  from: '.json', to: '.tex', suffix: 'tex',
+  intro: 'Choose a .zip or a folder of MoSS packets (.json). Each one becomes a compilable round .tex file in the same place in the tree; you get them all in one .zip folder. JSON files that aren’t MoSS packets are skipped.',
+  convert(text) {
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error('not valid JSON'); }
+    if (!Array.isArray(data?.questions)) return null;
+    const round = mossToRound(data);
+    const complete = round.pairs.filter((p) => p.tu && p.b).length;
+    if (!complete) return null;
+    return { text: mossRoundToTex(round), label: round.packet || '—', count: complete * 2, warnings: round.warnings };
+  },
+};
+
+function converterBatch(spec) {
+  const zipInp = el('input', { type: 'file', accept: '.zip,application/zip', style: 'display:none' });
+  const dirInp = el('input', { type: 'file', multiple: true, style: 'display:none' });
+  dirInp.setAttribute('webkitdirectory', '');
+  const results = el('div', { style: 'margin-top:16px' });
+  let outputs = []; // [{ path, text }]
+  let projectName = 'overleaf';
+  const outZip = () => `${projectName}-${spec.suffix}`;
+  const fromRe = new RegExp('\\' + spec.from + '$', 'i');
+
+  // files: [{ path, read: () => Promise<string> }], paths relative to the project root.
+  const run = async (files) => {
+    clear(results).appendChild(el('p', { class: 'muted', text: 'Converting…' }));
+    outputs = [];
+    const rows = [];
+    const inputs = files.filter((f) => fromRe.test(f.path) && !/(^|\/)(__MACOSX|\.)/.test(f.path))
+      .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+    for (const f of inputs) {
+      let res;
+      try { res = spec.convert(await f.read(), f.path); }
+      catch (err) { rows.push({ path: f.path, error: err.message || String(err) }); continue; }
+      if (!res) { rows.push({ path: f.path, skipped: true }); continue; }
+      const outPath = f.path.replace(fromRe, spec.to);
+      outputs.push({ path: `${outZip()}/${outPath}`, text: res.text });
+      rows.push({ path: f.path, outPath, res });
+    }
+    drawResults(rows, inputs.length);
+  };
+
+  const drawResults = (rows, inCount) => {
+    clear(results);
+    if (!inCount) { results.appendChild(emptyState(`No ${spec.from} files found there.`)); return; }
+    const ok = rows.filter((r) => r.res);
+    const tbody = el('tbody', {}, rows.map((r) => el('tr', {}, [
+      el('td', { text: r.path }),
+      el('td', { text: r.res ? r.res.label : '—' }),
+      el('td', { text: r.res ? String(r.res.count) : '—' }),
+      el('td', {}, [
+        r.error ? el('span', { class: 'chip danger', text: 'Error: ' + r.error })
+          : r.skipped ? el('span', { class: 'chip subtle', text: 'Skipped — no round in it' })
+          : el('span', { class: 'chip' + (r.res.warnings.length ? ' warn' : ''), text: '→ ' + r.outPath }),
+        r.res ? warningsList(r.res.warnings) : null,
+      ]),
+    ])));
+    results.append(
+      el('div', { class: 'row-end gap', style: 'justify-content:space-between;margin-bottom:10px' }, [
+        el('span', { class: 'muted', text: `${ok.length} round${ok.length === 1 ? '' : 's'} converted from ${inCount} ${spec.from} file${inCount === 1 ? '' : 's'}.` }),
+        el('button', { class: 'btn primary', text: `⬇ Download ${outZip()}.zip`, disabled: !ok.length, onclick: () => {
+          triggerDownload(makeZip(outputs), `${outZip()}.zip`);
+        } }),
+      ]),
+      el('div', { class: 'table-host' }, [el('table', { class: 'qtable' }, [
+        el('thead', {}, [el('tr', {}, ['File', 'Packet', 'Questions', 'Result'].map((h) => el('th', { text: h })))]),
+        tbody,
+      ])]),
+    );
+  };
+
+  const fail = (err) => { clear(results); toast(err.message || String(err), 'error'); };
+  const safeName = (s) => (s || 'overleaf').replace(/[^a-z0-9._-]+/gi, '_');
+
+  zipInp.addEventListener('change', async () => {
+    const f = zipInp.files[0];
+    zipInp.value = '';
+    if (!f) return;
+    projectName = safeName(f.name.replace(/\.zip$/i, ''));
+    try {
+      const entries = (await readZip(await f.arrayBuffer())).filter((e) => !/(^|\/)__MACOSX\//.test(e.path));
+      // A zip of a folder puts everything under that folder; drop it so it isn't repeated in the output.
+      const top = entries[0]?.path.split('/')[0];
+      if (top && entries.every((e) => e.path.startsWith(top + '/'))) for (const e of entries) e.path = e.path.slice(top.length + 1);
+      const dec = new TextDecoder('utf-8');
+      await run(entries.map((e) => ({ path: e.path, read: async () => dec.decode(e.bytes) })));
+    } catch (err) { fail(err); }
+  });
+  dirInp.addEventListener('change', async () => {
+    const list = [...dirInp.files];
+    dirInp.value = '';
+    if (!list.length) return;
+    // webkitRelativePath starts with the chosen folder's name; use it as the project name.
+    projectName = safeName(list[0].webkitRelativePath.split('/')[0]);
+    try {
+      await run(list.map((f) => ({ path: f.webkitRelativePath.split('/').slice(1).join('/') || f.name, read: () => f.text() })));
+    } catch (err) { fail(err); }
+  });
+
+  return el('div', { class: 'card' }, [
+    el('p', { class: 'muted', style: 'margin-top:0', text: spec.intro }),
+    el('div', { class: 'row-end gap', style: 'justify-content:flex-start' }, [
+      el('button', { class: 'btn primary', text: '📦 Choose .zip', onclick: () => zipInp.click() }),
+      el('button', { class: 'btn ghost', text: '📁 Choose folder', onclick: () => dirInp.click() }),
+    ]),
+    zipInp, dirInp,
+    results,
+  ]);
 }
 
 // ── View: Admin (sub-tabs: Users / Import / Backups) ─────────────────────────────
